@@ -18,7 +18,7 @@ como pide el curso.
 | `rutas.txt` | Las 190 rutas reales (una por línea), generadas directo desde `route.csv` — no editar a mano |
 | `verificar_rutas.py` | Verifica cuáles rutas tienen buses activos ahora mismo (diagnóstico manual) |
 | `collect.py` | Recolector de telemetría en vivo → Redis (Upstash). Ya corregido: usa direcciones `I`/`R` |
-| `.github/workflows/collect.yml` | Cron que corre `collect.py` cada 10 min en GitHub Actions |
+| `.github/workflows/collect.yml` | Corre `collect.py` en bucle (1 ciclo cada 10 min durante ~5h40); el cron lo relanza cada 6 h |
 | `.env.example` | Plantilla de la variable `UPSTASH_REDIS_URL` (no subir el `.env` real) |
 | `gtfs/` | Acá van `stop.csv`, `route.csv`, `shape.csv` (no se versionan, ver `.gitignore`) |
 | `resultados/` | Salidas de `consultas.py` |
@@ -68,7 +68,7 @@ de buses (día, no madrugada).
 **Paso 3 — automatizar con GitHub Actions:**
 1. En el repo de GitHub: Settings → Secrets and variables → Actions → New repository secret
    → nombre `UPSTASH_REDIS_URL`, valor la URL de Upstash.
-2. Subir `.github/workflows/collect.yml` (ya incluido acá) — corre solo cada 10 min.
+2. Subir `.github/workflows/collect.yml` (ya incluido acá) — corre solo: cada ejecución hace un bucle interno de 10 min y el cron la relanza cada 6 h (el cron de Actions por sí solo es poco puntual: con `*/10` observamos huecos de 5-9 h).
 3. Verificar en la pestaña **Actions** que las corridas salgan en verde.
 4. Importante: GitHub desactiva automáticamente un cron si el repo lleva 60+ días sin
    actividad. Si en algún momento ven "This scheduled workflow is disabled", hay que
@@ -101,3 +101,19 @@ de buses (día, no madrugada).
 - Un `rutas.txt` generado por IA (dos veces, de dos formas distintas) traía nombres de ruta
   inventados que no existen en `route.csv` real, y le faltaban rutas reales. Se reemplazó por
   uno generado directo desde `route.csv` (190 líneas, verificado).
+
+
+## Integración Redis → PostGIS (telemetría)
+
+Con la telemetría ya acumulada en Upstash:
+
+```bash
+# Windows PowerShell
+$env:UPSTASH_REDIS_URL="rediss://default:<password>@<host>:6379"
+python etl_redis_a_postgis.py     # carga incremental a la tabla telemetria (SRID 5361)
+python consultas.py               # ahora incluye desvíos >50 m y tráfico por paradero
+```
+
+`etl_redis_a_postgis.py` es incremental e idempotente (`UNIQUE(ruta, redis_id)`), así que se
+puede correr de nuevo para traer solo los eventos nuevos. Después, reabrir `analisis.ipynb` y
+hacer *Restart & Run All*.
