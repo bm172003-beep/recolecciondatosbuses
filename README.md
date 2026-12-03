@@ -3,117 +3,111 @@
 Procesamiento Masivo de Datos · USM 2026-2 · Prof. Diego Ramírez · Paralelo 701
 Integrantes: Javier Fernández · Benjamín Medina
 
-Pipeline que combina dos familias: **Geoespacial (PostGIS)** sobre el GTFS estático
-de la red RED/TransApp del Gran Concepción, y **Streaming (Redis/Upstash)** sobre la
-telemetría en vivo de la misma API. Todo en **SRID 5361** (SIRGAS-Chile / UTM 19S),
-como pide el curso.
+Pipeline que combina dos familias: **Geoespacial (PostGIS)** sobre el GTFS estático de la
+red RED/TransApp del Gran Concepción, y **Streaming (Redis/Upstash)** sobre la telemetría en
+vivo de la misma API. Un ETL lleva la telemetría de Redis a PostGIS y las consultas cruzan ambas.
+Todo en **SRID 5361** (SIRGAS-Chile / UTM 19S), como pide el curso.
 
-## 0. Qué hay en esta carpeta
+```
+API TransApp ──► GitHub Actions (collect.py) ──► Redis Streams (Upstash)
+                                                       │  etl_redis_a_postgis.py
+GTFS estático (gtfs/*.csv) ── cargar.py ──────────────►▼
+                                                   PostGIS (Docker, SRID 5361)
+                                                       │  consultas.py · analisis.ipynb
+```
+
+## Resultados (corrida del 02/12/2026)
+
+| Qué | Valor |
+|---|---|
+| Paraderos / trazados de ruta | 2.256 / 198 (18.959 puntos) |
+| Pings GPS de telemetría en PostGIS | 440.802 (187 rutas, 1.856 buses, 28/08 → 02/12/2026) |
+| Paraderos a ≤300 m de Plaza Independencia | 14 (EXPLAIN ANALYZE: Bitmap Index Scan en `idx_paraderos_geom`, 0,10 ms) |
+| Join espacial paraderos × telemetría (≤30 m) | 192.734 cruces en ~329 ms con `idx_telemetria_geom` |
+| Ruta con más pings fuera de su trazado (>50 m) | 63G Retorno: 30,4 % (196 de 645) |
+
+El análisis completo y explicado está en **`analisis.ipynb`** (ya ejecutado, con sus salidas).
+
+## Qué hay en esta carpeta
 
 | Archivo | Qué hace |
 |---|---|
 | `docker-compose.yml` | Levanta PostGIS (Postgres 16 + PostGIS 3.4) |
-| `cargar.py` | ETL: carga `gtfs/stop.csv` y `gtfs/shape.csv` a PostGIS, en 5361, con índices GiST + ANALYZE |
-| `consultas.py` | Corre consultas espaciales de ejemplo + un `EXPLAIN ANALYZE` |
-| `rutas.txt` | Las 190 rutas reales (una por línea), generadas directo desde `route.csv` — no editar a mano |
-| `verificar_rutas.py` | Verifica cuáles rutas tienen buses activos ahora mismo (diagnóstico manual) |
-| `collect.py` | Recolector de telemetría en vivo → Redis (Upstash). Ya corregido: usa direcciones `I`/`R` |
-| `.github/workflows/collect.yml` | Corre `collect.py` en bucle (1 ciclo cada 10 min durante ~5h40); el cron lo relanza cada 6 h |
-| `.env.example` | Plantilla de la variable `UPSTASH_REDIS_URL` (no subir el `.env` real) |
-| `gtfs/` | Acá van `stop.csv`, `route.csv`, `shape.csv` (no se versionan, ver `.gitignore`) |
-| `resultados/` | Salidas de `consultas.py` |
+| `gtfs/` | `stop.csv`, `route.csv`, `shape.csv` (GTFS estático, versionados) |
+| `cargar.py` | Carga paraderos y trazados a PostGIS en 5361, con índices GiST + ANALYZE |
+| `etl_redis_a_postgis.py` | ETL incremental e idempotente: Redis Streams → tabla `telemetria` (necesita credenciales) |
+| `datos/telemetria_snapshot.csv.gz` | Snapshot de la telemetría (440.802 filas) para reproducir **sin credenciales** |
+| `cargar_snapshot.py` | Carga el snapshot a `telemetria` (alternativa a `etl_redis_a_postgis.py`) |
+| `exportar_telemetria.py` | Genera el snapshot desde PostGIS |
+| `consultas.py` | Consultas espaciales + `EXPLAIN ANALYZE` |
+| `analisis.ipynb` | Notebook explicado con todas las consultas y resultados |
+| `collect.py` | Recolector de telemetría en vivo → Redis (modo bucle: un ciclo cada 10 min) |
+| `.github/workflows/collect.yml` | Ejecuta `collect.py` en GitHub Actions (el cron lo relanza cada 6 h) |
+| `rutas.txt` | Las 190 rutas reales, generadas desde `route.csv` — no editar a mano |
+| `verificar_rutas.py` | Diagnóstico manual: qué rutas tienen buses activos ahora |
+| `requirements.txt` | Dependencias de Python |
+| `.env.example` | Plantilla de `UPSTASH_REDIS_URL` (no subir el `.env` real) |
 
-## 1. Reproducir desde cero (parte PostGIS)
+## Reproducir (sin credenciales) — camino recomendado
 
-Requisitos: Docker y Python 3.8+.
-
-**Paso 1 — poner los datos fuente en `gtfs/`:**
-Copia ahí `stop.csv`, `route.csv` y `shape.csv` (vienen de `gtfs_concepcion.zip`, el feed
-estático de la red RED/TransApp Gran Concepción — zona `f083f24e-7fee-4fdc-9520-dbbdae877f07`).
-
-**Paso 2 — levantar PostGIS y cargar:**
-```bash
-docker compose up -d --wait
-pip install psycopg2-binary
-python cargar.py
-```
-`cargar.py` crea las tablas `paraderos` (Point) y `rutas_trazado` (LineString), transforma
-todo a SRID 5361, crea los índices GiST, corre `ANALYZE` y termina con `VALIDACIÓN OK`
-(o falla explicando qué faltó — no hay que editar nada a mano).
-
-**Paso 3 — correr las consultas:**
-```bash
-python consultas.py
-```
-Imprime paraderos cercanos a un punto, el top 10 de rutas más largas, y el plan de
-ejecución (`EXPLAIN ANALYZE`) de la consulta de cercanía — para mostrar qué índice se usa.
-
-**Consola SQL directa:** `docker compose exec db psql -U pmd -d transporte`
-**Apagar:** `docker compose down` (los datos quedan) · `docker compose down -v` (borra todo)
-
-## 2. Reproducir desde cero (parte Streaming)
-
-**Paso 1 — crear la base Redis en Upstash** (gratis): https://upstash.com → Redis → crear
-database → copiar la URL de conexión (`rediss://...`).
-
-**Paso 2 — probar localmente:**
-```bash
-pip install requests redis
-export UPSTASH_REDIS_URL="rediss://default:...@....upstash.io:..."
-python collect.py
-```
-Debería imprimir `Eventos insertados en este ciclo: N` con N > 0 en horario de operación
-de buses (día, no madrugada).
-
-**Paso 3 — automatizar con GitHub Actions:**
-1. En el repo de GitHub: Settings → Secrets and variables → Actions → New repository secret
-   → nombre `UPSTASH_REDIS_URL`, valor la URL de Upstash.
-2. Subir `.github/workflows/collect.yml` (ya incluido acá) — corre solo: cada ejecución hace un bucle interno de 10 min y el cron la relanza cada 6 h (el cron de Actions por sí solo es poco puntual: con `*/10` observamos huecos de 5-9 h).
-3. Verificar en la pestaña **Actions** que las corridas salgan en verde.
-4. Importante: GitHub desactiva automáticamente un cron si el repo lleva 60+ días sin
-   actividad. Si en algún momento ven "This scheduled workflow is disabled", hay que
-   reactivarlo a mano desde esa misma pestaña, o simplemente hacer un commit.
-
-## 3. Fuentes y versión
-
-| Fuente | Qué es | Zona |
-|---|---|---|
-| GTFS estático RED/TransApp | `stop.csv` (2.256 paraderos), `route.csv` (190 rutas / 560 variantes), `shape.csv` (~19.000 puntos de trazado) | Gran Concepción, `public_id f083f24e-7fee-4fdc-9520-dbbdae877f07` |
-| API en vivo (no oficial, reverse-engineered) | `synoptic/machines` — posición, patente, bearing de cada bus activo | Misma zona |
-
-## 4. Decisiones
-
-- **SRID.** Todo se transforma a 5361 al cargar (`ST_Transform` desde 4326), como pide el curso.
-- **`rutas_trazado` por `shape_id`.** Cada combinación ruta+dirección (`<ruta>_<I|R>`) es una
-  fila con su propia `LineString`, construida ordenando los puntos de `shape.csv` por `sequence`
-  (equivalente a `shape_pt_sequence` del GTFS estándar).
-- **Qué es un "paradero".** Se cargan todos los de `stop.csv` que tienen `stop_lat`/`stop_lon`
-  válidos; los que no, se descartan y se cuentan en el log de `cargar.py`.
-- **Riesgo principal y mitigación.** La fuente de telemetría en vivo es una API no oficial —
-  por eso el proyecto se apoya principalmente en el GTFS estático (familia PostGIS, datos
-  garantizados) y trata el streaming como familia complementaria.
-
-## 5. Qué no funcionó (y se corrigió)
-
-- `collect.py` llamaba a la API con direcciones `["I", "V"]`. La API solo acepta `I` (Ida) y
-  `R` (Retorno) — `"V"` no existe, así que la mitad de las llamadas nunca trajo datos desde que
-  empezó la automatización. Corregido a `["I", "R"]`.
-- Un `rutas.txt` generado por IA (dos veces, de dos formas distintas) traía nombres de ruta
-  inventados que no existen en `route.csv` real, y le faltaban rutas reales. Se reemplazó por
-  uno generado directo desde `route.csv` (190 líneas, verificado).
-
-
-## Integración Redis → PostGIS (telemetría)
-
-Con la telemetría ya acumulada en Upstash:
+Requisitos: Docker y Python 3.8+. Todo lo necesario está en el repositorio.
 
 ```bash
-# Windows PowerShell
-$env:UPSTASH_REDIS_URL="rediss://default:<password>@<host>:6379"
-python etl_redis_a_postgis.py     # carga incremental a la tabla telemetria (SRID 5361)
-python consultas.py               # ahora incluye desvíos >50 m y tráfico por paradero
+git clone https://github.com/bm172003-beep/recolecciondatosbuses.git
+cd recolecciondatosbuses
+pip install -r requirements.txt
+
+docker compose up -d --wait     # 1. levanta PostGIS
+python cargar.py                # 2. GTFS -> PostGIS. Debe terminar en VALIDACION OK
+python cargar_snapshot.py       # 3. telemetria -> PostGIS. Debe terminar en CARGA OK
+python consultas.py             # 4. consultas + EXPLAIN ANALYZE
+jupyter notebook analisis.ipynb # 5. Kernel > Restart & Run All
 ```
 
-`etl_redis_a_postgis.py` es incremental e idempotente (`UNIQUE(ruta, redis_id)`), así que se
-puede correr de nuevo para traer solo los eventos nuevos. Después, reabrir `analisis.ipynb` y
-hacer *Restart & Run All*.
+Resultado esperado: 2.256 paraderos, 198 trazados, 440.802 pings de telemetría.
+(`python -m pip install ...` si `pip` está bloqueado por la política de la máquina en Windows.)
+
+Consola SQL: `docker compose exec db psql -U pmd -d transporte`.
+Apagar: `docker compose down` (conserva datos) · `docker compose down -v` (borra todo).
+
+## Reproducir con datos en vivo (necesita Upstash)
+
+1. Crear una base Redis gratis en https://upstash.com y copiar la URL (`rediss://...`).
+2. Definir la variable de entorno (nunca escribirla en el código ni subirla al repo):
+   - Linux/Mac: `export UPSTASH_REDIS_URL="rediss://default:...@....upstash.io:6379"`
+   - Windows PowerShell: `$env:UPSTASH_REDIS_URL="rediss://default:...@....upstash.io:6379"`
+3. Probar el recolector: `python collect.py` → imprime `Eventos insertados en este ciclo: N`
+   (N > 0 en horario de operación; de madrugada casi no hay buses).
+4. Automatizar: en GitHub, Settings → Secrets and variables → Actions → secret
+   `UPSTASH_REDIS_URL`. El workflow `collect.yml` queda corriendo solo. Si GitHub muestra
+   "This scheduled workflow is disabled" (repos sin actividad por 60 días), reactivarlo desde Actions.
+5. Cargar a PostGIS: `python etl_redis_a_postgis.py` (puede repetirse; solo trae lo nuevo).
+6. Regenerar el snapshot si se quiere versionar más datos: `python exportar_telemetria.py`.
+
+## Fuentes
+
+| Fuente | Qué es |
+|---|---|
+| GTFS estático RED/TransApp | `stop.csv` (2.256 paraderos), `route.csv` (190 rutas / 560 variantes), `shape.csv` (~19.000 puntos). Zona `f083f24e-7fee-4fdc-9520-dbbdae877f07` |
+| API en vivo (no oficial) | `synoptic/machines`: posición, patente y rumbo de cada bus activo. Direcciones válidas: `I` (Ida) y `R` (Retorno) |
+
+## Decisiones
+
+- **SRID 5361** (métrico): todo se transforma desde 4326 al cargar; las distancias salen en metros.
+- **`rutas_trazado` por `shape_id`**: una `LineString` por ruta+dirección, ordenando los puntos por `sequence`.
+- **Telemetría**: el instante `ts` es el de captura (id del stream de Redis); el ETL descarta pings con
+  coordenadas vacías o fuera del Gran Concepción. Clave única `(ruta, redis_id)` → carga idempotente.
+- **Muestreo**: el cron de GitHub Actions es de mejor esfuerzo y dejó huecos de 5–9 h antes del
+  20/11/2026; desde entonces el recolector hace su propio bucle de 10 min. Las consultas espaciales
+  no dependen del intervalo entre pings; un análisis de tiempos de viaje sí lo requeriría.
+- **Riesgo**: la API de telemetría no es oficial y puede cambiar; por eso el pipeline conserva todo en Redis y PostGIS.
+
+## Qué no funcionó (y se corrigió)
+
+- `collect.py` consultaba direcciones `["I", "V"]`; la API solo acepta `I` y `R`, así que la mitad de
+  las llamadas nunca trajo datos. Corregido a `["I", "R"]`.
+- Un `rutas.txt` generado por IA traía nombres de ruta que no existen en `route.csv` y omitía rutas
+  reales. Se reemplazó por uno generado directo desde `route.csv` (190 líneas, verificado).
+- No todas las rutas tienen trazado en ambos sentidos (p. ej. `12A` solo tiene Retorno): hay 198
+  trazados para 190 rutas. Una consulta filtrando el sentido ausente devuelve 0 filas.
+- "Fuera de trazado" (>50 m) no equivale a desvío: incluye cocheras, terminales y ruido GPS.
