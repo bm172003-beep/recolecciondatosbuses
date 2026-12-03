@@ -40,6 +40,7 @@ El análisis completo y explicado está en **`analisis.ipynb`** (ya ejecutado, c
 | `cargar_snapshot.py` | Carga el snapshot a `telemetria` (alternativa a `etl_redis_a_postgis.py`) |
 | `exportar_telemetria.py` | Genera el snapshot desde PostGIS |
 | `consultas.py` | Consultas espaciales + `EXPLAIN ANALYZE` |
+| `generar_mapa.py` | Genera `mapa_interactivo.html`: red completa, ruta 63G con sus pings (verde/rojo según distancia al trazado) y top 10 paraderos |
 | `analisis.ipynb` | Notebook explicado con todas las consultas y resultados |
 | `collect.py` | Recolector de telemetría en vivo → Redis (modo bucle: un ciclo cada 10 min) |
 | `.github/workflows/collect.yml` | Ejecuta `collect.py` en GitHub Actions (el cron lo relanza cada 6 h) |
@@ -62,6 +63,7 @@ python cargar.py                # 2. GTFS -> PostGIS. Debe terminar en VALIDACIO
 python cargar_snapshot.py       # 3. telemetria -> PostGIS. Debe terminar en CARGA OK
 python consultas.py             # 4. consultas + EXPLAIN ANALYZE
 jupyter notebook analisis.ipynb # 5. Kernel > Restart & Run All
+python generar_mapa.py          # 6. (opcional) mapa interactivo -> mapa_interactivo.html
 ```
 
 Resultado esperado: 2.256 paraderos, 198 trazados, 440.802 pings de telemetría.
@@ -100,6 +102,10 @@ Apagar: `docker compose down` (conserva datos) · `docker compose down -v` (borr
 - **Muestreo**: el cron de GitHub Actions es de mejor esfuerzo y dejó huecos de 5–9 h antes del
   20/11/2026; desde entonces el recolector hace su propio bucle de 10 min. Las consultas espaciales
   no dependen del intervalo entre pings; un análisis de tiempos de viaje sí lo requeriría.
+- **Qué es un ping**: la posición actual de un bus en el instante de la consulta, no un evento de paradero:
+  solo el 37,3 % de los pings cae a ≤30 m de un paradero. El 19,9 % de las lecturas (`plate`, `api_ts`) se repite
+  (bus sin posición nueva entre capturas, o el mismo bus devuelto bajo varias rutas). No se sabe si `api_ts` es hora
+  del GPS o del servidor (API no documentada).
 - **Riesgo**: la API de telemetría no es oficial y puede cambiar; por eso el pipeline conserva todo en Redis y PostGIS.
 
 ## Qué no funcionó (y se corrigió)
